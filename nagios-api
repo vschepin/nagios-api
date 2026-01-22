@@ -13,29 +13,29 @@ Copyright (c) 2011-2012 by Bump Technologies, Inc and other authors and
 contributors. See the LICENSE file for full licensing information.
 
 '''
-
-
-import datetime
+import asyncio
+import atexit
+import grp
+import logging
 import os
+import pwd
 import re
 import sys
 import time
-import types
-import atexit
-import urllib
-import pwd
-import grp
-from gzip import GzipFile
-from StringIO import StringIO
 from optparse import OptionParser
-from diesel import Application, Loop, Service, sleep
-from diesel.logmod import log, levels
-from diesel.util.lock import synchronized
-from diesel.protocols import http
-from json import dumps
-from nagios import Comment, Downtime, Nagios
-from werkzeug.exceptions import BadRequest
 from signal import signal, SIGTERM
+from typing import Optional
+
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
+
+from nagios import Comment, Downtime, Nagios
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger('nagios-api')
 
 CMDFILE = None
 CMD_ENABLED = False
@@ -44,31 +44,19 @@ URL_REGEX = re.compile(r'^/(\w+)(?:/([\w\d\.\+\-\s]+)?)?$')
 NAGIOS = None
 NLOG = []
 NLOGLINES = 0
-ALLOW_ORIGIN = None
+
 PID_FILE = "/var/run/nagios-api.pid"
 CFG_DIRECTORY = "/usr/local/nagios/etc/objects"
 
+cmd_lock = asyncio.Lock()
+app = FastAPI()
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 def _send_json(req, success, content):
     '''Internal JSON sender.
 
     '''
-    global ALLOW_ORIGIN
-    out = dumps({ 'success': success, 'content': content }, ensure_ascii=False)
-    headers = {
-        'Content-Length': len(out),
-        'Content-Type': 'application/json'
-    }
-    if ALLOW_ORIGIN is not None:
-        headers['Access-Control-Allow-Origin'] = ALLOW_ORIGIN
-    if 'gzip' in req.headers.get('Accept-Encoding', ''):
-        headers['Content-Encoding'] = 'gzip'
-        strout = StringIO()
-        f = GzipFile(fileobj=strout, mode='w')
-        f.write(out)
-        f.close()
-        out = strout.getvalue()
-    return http.Response(out, 200, headers)
+    return JSONResponse(content={"success": success, "content": content})
 
 
 def json_error(req, msg):
@@ -85,7 +73,7 @@ def json_response(req, msg):
     return _send_json(req, True, msg)
 
 
-def http_problems(req, objid, reqobj):
+async def http_problems(req, objid, reqobj):
     '''Get a host->service mapping for "All Problems". This is
     the method to use to get the data needed to display a simmilar
     view to the nagios "Problems" view.
@@ -105,7 +93,7 @@ def http_problems(req, objid, reqobj):
     return json_response(req, hosts)
 
 
-def http_state(req, objid, reqobj):
+async def http_state(req, objid, reqobj):
     '''Get a host->service mapping and return the basic state. This is
     the method to use to have status scripts or web interfaces that
     contain basic overview information.
@@ -120,7 +108,7 @@ def http_state(req, objid, reqobj):
     return json_response(req, NAGIOS.for_json())
 
 
-def http_objects(req, objid, reqobj):
+async def http_objects(req, objid, reqobj):
     '''Get a host->service mapping. Does not return any data about what
     these objects are. This is to be used to efficiently get a list of
     everything that exists in the world.
@@ -138,7 +126,7 @@ def http_objects(req, objid, reqobj):
     return json_response(req, ret)
 
 
-def http_status(req, objid, reqobj):
+async def http_status(req, objid, reqobj):
     global NAGIOS
     if objid is not None:
         return json_error(req, 'Unexpected object ID.')
@@ -148,7 +136,7 @@ def http_status(req, objid, reqobj):
     return json_response(req, ret)
 
 
-def http_host(req, objid, reqobj):
+async def http_host(req, objid, reqobj):
     '''Get a view of a single host.
     Shows all of the variables for the host object.
     '''
@@ -163,11 +151,11 @@ def http_host(req, objid, reqobj):
     host_keys = [ x for x in dir(NAGIOS.hosts[objid]) if not x.startswith('__') ]
     for host_key in host_keys:
         value = getattr(NAGIOS.hosts[objid], host_key)
-        if type(value) == types.StringType:
+        if isinstance(value, str):
             ret[host_key] = value
         # return comment and downtime data too, if either exists
-        elif type(value) == dict:
-            for k, v in value.iteritems():
+        elif isinstance(value, dict):
+            for k, v in value.items():
                 if isinstance( v, Comment ):
                     ret['comment'].append( v.for_json() )
                 elif isinstance( v, Downtime ):
@@ -186,13 +174,13 @@ def _mkdir_recursive(self, path):
     if not os.path.exists(path):
         os.mkdir(path)
 
-def http_restart_nagios(req, objid, reqobj):
+async def http_restart_nagios(req, objid, reqobj):
     if not send_nagios_command('RESTART_PROGRAM'):
         return json_error(req, 'Restart failed.')
     else:
         return json_response(req, 'Restart successful')
 
-def http_send_raw_command(req, objid, reqobj):
+async def http_send_raw_command(req, objid, reqobj):
     command = reqobj['command']
     if not command:
         return json_error(req, "Missing command to send to nagios")
@@ -202,7 +190,7 @@ def http_send_raw_command(req, objid, reqobj):
 
     return json_response(req, "Nagios command succeeded")
 
-def http_update_host(req, objid, reqobj):
+async def http_update_host(req, objid, reqobj):
 
     global CFG_DIRECTORY
 
@@ -222,9 +210,8 @@ def http_update_host(req, objid, reqobj):
         os.remove(file_path)
 
     try:
-        f = file(file_path, 'w')
-        f.write(text)
-        f.close()
+        with open(file_path, 'w') as f:
+            f.write(text)
 
         sys.stdout.write("file saved %s " % file_name)
 
@@ -246,7 +233,7 @@ def http_update_host(req, objid, reqobj):
         return json_response(req, ret)
 
 
-def http_service(req, objid, reqobj):
+async def http_service(req, objid, reqobj):
     '''Get a view of a single service on one host.
     Shows all of the variables for the host object.
     '''
@@ -261,12 +248,12 @@ def http_service(req, objid, reqobj):
         service_keys = [ x for x in dir(NAGIOS.services[objid][service]) if not x.startswith('__') ]
         for service_key in service_keys:
             value = getattr(NAGIOS.services[objid][service], service_key)
-            if type(value) == types.StringType:
+            if isinstance(value, str):
                 ret[service][service_key] = value
     return json_response(req, ret)
 
 
-def http_log(req, objid, reqobj):
+async def http_log(req, objid, reqobj):
     '''Return the recent Nagios log entries. This is useful if you just
     want to see what has happened recently. See the subscribe method if
     you want to be notified when new log lines are added.
@@ -280,7 +267,7 @@ def http_log(req, objid, reqobj):
     return json_response(req, NLOG)
 
 
-def http_disable_notifications(req, objid, reqobj):
+async def http_disable_notifications(req, objid, reqobj):
     '''Given a service or host, disable notifications for it.
 
     If you specify the host parameter and also set 'services_too' to
@@ -314,7 +301,7 @@ def http_disable_notifications(req, objid, reqobj):
     return json_response(req, 'disabled')
 
 
-def http_enable_notifications(req, objid, reqobj):
+async def http_enable_notifications(req, objid, reqobj):
     '''Given a service or host, enable notifications for it.
 
     If you specify the host parameter and also set 'services_too' to
@@ -347,7 +334,7 @@ def http_enable_notifications(req, objid, reqobj):
                 return json_error(req, 'Failed sending command to Nagios.')
     return json_response(req, 'enabled')
 
-def http_disable_checks(req, objid, reqobj):
+async def http_disable_checks(req, objid, reqobj):
     '''Given a service or host, disable active checks for it.
 
     If you specify the host parameter and also set 'services_too' to
@@ -381,7 +368,7 @@ def http_disable_checks(req, objid, reqobj):
     return json_response(req, 'disabled')
 
 
-def http_enable_checks(req, objid, reqobj):
+async def http_enable_checks(req, objid, reqobj):
     '''Given a service or host, enable active check for it.
 
     If you specify the host parameter and also set 'services_too' to
@@ -415,7 +402,7 @@ def http_enable_checks(req, objid, reqobj):
     return json_response(req, 'enabled')
 
 
-def http_schedule_downtime(req, objid, reqobj):
+async def http_schedule_downtime(req, objid, reqobj):
     '''Given a service or host, schedule downtime for it. The main mode
     for this API is to schedule a hard downtime that starts now and ends
     after so many seconds.
@@ -471,7 +458,7 @@ def http_schedule_downtime(req, objid, reqobj):
     return json_response(req, 'scheduled')
 
 
-def http_cancel_downtime(req, objid, reqobj):
+async def http_cancel_downtime(req, objid, reqobj):
     '''Given a downtime_id in objid, cancel that downtime. Alternately,
     this method will expect a host and/or service parameter and use that
     to cancel any matching downtimes.
@@ -500,7 +487,7 @@ def http_cancel_downtime(req, objid, reqobj):
         if obj is None:
             return json_error(req, 'Failed to get host or service for downtime.')
         if obj.service is None and services_too:
-            for svc in obj.services.itervalues():
+            for svc in obj.services.values():
                 dts += svc.downtimes.values()
         dts += obj.downtimes.values()
 
@@ -520,7 +507,7 @@ def http_cancel_downtime(req, objid, reqobj):
 
 
 
-def http_schedule_hostgroup_downtime(req, objid, reqobj):
+async def http_schedule_hostgroup_downtime(req, objid, reqobj):
     '''Given a hostgroup, schedule downtime for all the hosts in the hostgroup.
     The main mode for this API is to schedule a hard downtime that starts now and ends
     after so many seconds.
@@ -570,7 +557,7 @@ def http_schedule_hostgroup_downtime(req, objid, reqobj):
 
 
 
-def http_submit_result(req, objid, reqobj):
+async def http_submit_result(req, objid, reqobj):
     '''Submits a check result for a host or service. This is mostly used
     for passive services where Nagios is not responsible for doing the
     checks itself.
@@ -616,7 +603,7 @@ def http_submit_result(req, objid, reqobj):
     return json_response(req, 'submitted')
 
 
-def http_acknowledge_problem(req, objid, reqobj):
+async def http_acknowledge_problem(req, objid, reqobj):
     '''Submits an acknowledgement of a host or service problem. This is used
     when you have an open issue, that you want to acknowledge to prevent it
     from sending further alerts.
@@ -699,7 +686,7 @@ def http_acknowledge_problem(req, objid, reqobj):
     return json_response(req, 'submitted')
 
 
-def http_remove_acknowledgement(req, objid, reqobj):
+async def http_remove_acknowledgement(req, objid, reqobj):
     '''Removes an acknowledgement from a host or service.
 
     You are required to send at minimum a host parameter, and
@@ -729,7 +716,7 @@ def http_remove_acknowledgement(req, objid, reqobj):
     return json_response(req, 'submitted')
 
 
-def http_add_comment(req, objid, reqobj):
+async def http_add_comment(req, objid, reqobj):
     '''Adds a comment to a host or service.
 
     You are required to send at minimum a host and comment parameter,
@@ -781,7 +768,7 @@ def http_add_comment(req, objid, reqobj):
     return json_response(req, 'submitted')
 
 
-def http_delete_comment(req, objid, reqobj):
+async def http_delete_comment(req, objid, reqobj):
     '''Deletes one or all comments for a host or service.
 
     You are required to supply atleast the host parameter along with
@@ -829,7 +816,7 @@ def http_delete_comment(req, objid, reqobj):
     return json_response(req, 'submitted')
 
 
-def http_schedule_check(req, objid, reqobj):
+async def http_schedule_check(req, objid, reqobj):
     '''Schedules a check for a host or service.
 
     Requires the host parameter to be sent, and also accepts a service
@@ -904,78 +891,65 @@ def http_schedule_check(req, objid, reqobj):
 
     return json_response(req, 'submitted')
 
+DISPATCH = {
+    'GET': {
+        'log': http_log,
+        'state': http_state,
+        'objects': http_objects,
+        'host': http_host,
+        'service': http_service,
+        'problems': http_problems,
+        'status': http_status,
+        'service': http_service,
+        'restart_nagios': http_restart_nagios
+    },
+    'POST': {
+        'cancel_downtime': http_cancel_downtime,
+        'schedule_downtime': http_schedule_downtime,
+        'schedule_hostgroup_downtime': http_schedule_hostgroup_downtime,
+        'disable_notifications': http_disable_notifications,
+        'enable_notifications': http_enable_notifications,
+        'disable_checks': http_disable_checks,
+        'enable_checks': http_enable_checks,
+        'submit_result': http_submit_result,
+        'acknowledge_problem': http_acknowledge_problem,
+        'remove_acknowledgement': http_remove_acknowledgement,
+        'add_comment': http_add_comment,
+        'delete_comment': http_delete_comment,
+        'schedule_check': http_schedule_check,
+        'update_host': http_update_host,
+        'raw_command': http_send_raw_command
+    }
+}
 
-def http_handler(req):
+@app.api_route('/{verb}/{objid}', methods=['GET', 'POST'])
+@app.api_route('/{verb}', methods=['GET', 'POST'])
+async def http_handler(request: Request, verb: str, objid: Optional[str] = None):
     '''Handle an incoming HTTP request.
 
     '''
-    # All requests should follow this very simple format.
-    global URL_REGEX
-    url = req.script_root + req.path
-    url = urllib.unquote(url).decode('utf8')
-    res = URL_REGEX.match(url)
-    if res is None:
-        return json_error(req, 'Invalid request URI')
-    verb, objid = res.group(1), res.group(2)
+    global NAGIOS
+
     try:
         objid = int(objid)
-    except ValueError:
+    except (TypeError, ValueError):
         pass
-    except TypeError:
-        objid = None
 
-    # If it's a POST, try to extract a JSON object from the body.
     reqobj = None
-    if req.method == 'POST':
+    if request.method == 'POST':
         try:
-            reqobj = req.json
-        except BadRequest:
-            return json_error(req, 'Invalid JSON body')
+            reqobj = await request.json()
+        except Exception:
+            return json_error(request, 'Invalid JSON body')
 
-        if reqobj is None:
-            return json_error(req, 'No JSON detected, did you set '
-                    'the Content-Type to application/json?')
+    handler = DISPATCH.get(request.method, {}).get(verb)
+    if not handler:
+        return json_error(request, 'Verb %s (method %s) not supported' % (verb, request.method))
 
-    # Dispatch table goes here
-    dispatch = {
-        'GET': {
-            'log': http_log,
-            'state': http_state,
-            'objects': http_objects,
-            'host': http_host,
-            'service': http_service,
-            'problems': http_problems,
-            'status': http_status,
-            'service': http_service,
-            'restart_nagios': http_restart_nagios
-        },
-        'POST': {
-            'cancel_downtime': http_cancel_downtime,
-            'schedule_downtime': http_schedule_downtime,
-            'schedule_hostgroup_downtime': http_schedule_hostgroup_downtime,
-            'disable_notifications': http_disable_notifications,
-            'enable_notifications': http_enable_notifications,
-            'disable_checks': http_disable_checks,
-            'enable_checks': http_enable_checks,
-            'submit_result': http_submit_result,
-            'acknowledge_problem': http_acknowledge_problem,
-            'remove_acknowledgement': http_remove_acknowledgement,
-            'add_comment': http_add_comment,
-            'delete_comment': http_delete_comment,
-            'schedule_check': http_schedule_check,
-            'update_host': http_update_host,
-            'raw_command': http_send_raw_command
-        }
-    }
-
-    if req.method not in dispatch:
-        return json_error(req, 'Method %s not supported' % req.method)
-    if verb not in dispatch[req.method]:
-        return json_error(req, 'Verb %s (method %s) not supported' % (verb, req.method))
-    return dispatch[req.method][verb](req, objid, reqobj)
+    return await handler(request, objid, reqobj)
 
 
-def send_nagios_command(*args):
+async def send_nagios_command(*args):
     '''Send a simple command to our local Nagios server.
 
     '''
@@ -986,9 +960,9 @@ def send_nagios_command(*args):
     if len(args) < 1:
         log.error('Not enough parameters to send command')
         return False
-    arg = '[%d] ' % int(time.time()) + ';'.join(unicode(j) for j in args)
+    arg = '[%d] ' % int(time.time()) + ';'.join(str(j) for j in args)
     arg = arg.encode('utf-8')
-    with synchronized():
+    async with cmd_lock:
         log.info('Sending command: %s' % arg)
         try:
           fd = os.open(CMDFILE, os.O_WRONLY)
@@ -998,10 +972,9 @@ def send_nagios_command(*args):
           log.error(e)
           return False
         return True
-    return True
 
 
-def read_status(statusfile):
+async def read_status(statusfile):
     '''Monitor the Nagios status file and update our global data store
     with the data as it changes.
 
@@ -1010,22 +983,23 @@ def read_status(statusfile):
     mtime = None
     while True:
         if not os.path.isfile(statusfile):
+            log.info('status file not found, waiting')
             NAGIOS = Nagios(None)
-            sleep(5)
+            await asyncio.sleep(5)
             continue
 
         stat = os.stat(statusfile)
         if mtime is None or stat.st_mtime > mtime:
             try:
-               NAGIOS = Nagios(statusfile)
-            except ValueError,e:
-                print "You appear to have handed me a malformed status file - possibly the state retention file. Please check your arguments and try again."
+                NAGIOS = Nagios(statusfile)
+            except ValueError:
+                print("You appear to have handed me a malformed status file - possibly the state retention file. Please check your arguments and try again.")
                 sys.exit(-1)
             mtime = stat.st_mtime
-        sleep(1)
+        await asyncio.sleep(1)
 
 
-def read_log(logfile):
+async def read_log(logfile):
     '''This function reads the Nagios log file and parses events. This
     allows us to provide a pubsub style interface so people can get
     real-time updates from the Nagios system.
@@ -1038,7 +1012,7 @@ def read_log(logfile):
         loc = f.tell()
         line = f.readline()
         if not line:
-            sleep(1)
+            await asyncio.sleep(1)
             f.seek(loc)
             cts += 1 # Handle log rollovers by watching for no activity.
             if cts >= 60:
@@ -1060,18 +1034,18 @@ def write_pid():
         sys.exit(1)
     else:
         try:
-            file(PID_FILE, 'w').write(str(os.getpid()))
+            with open(PID_FILE, 'w') as f:
+                f.write(str(os.getpid()))
         except Exception as e:
             sys.stderr.write("%s\n" % e)
             sys.stderr.write("Unable to write pid file: %s\n" % PID_FILE)
             sys.exit(1)
 
-def main(argv):
+async def main(argv):
     '''A simple REST API for Nagios3.
 
     '''
-    global CMDFILE, CMD_ENABLED, LOG_ENABLED, ALLOW_ORIGIN, PID_FILE, CFG_DIRECTORY
-    app = Application()
+    global CMDFILE, CMD_ENABLED, LOG_ENABLED, PID_FILE, CFG_DIRECTORY
 
     parser = OptionParser(description='Give Nagios a REST API.')
     parser.add_option('-o', '--allow-origin', dest='alloworigin', metavar='ORIGIN',
@@ -1103,42 +1077,46 @@ def main(argv):
         parser.error('Port must be in the range 1..65535.')
 
     if options.quiet:
-        log.min_level = levels.WARNING
+        log.setLevel(logging.WARNING)
 
     if os.path.exists(options.commandfile):
         CMD_ENABLED = True
         CMDFILE = options.commandfile
     if options.alloworigin:
-        ALLOW_ORIGIN = options.alloworigin
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=[options.alloworigin],
+            allow_methods=["*"],
+            allow_headers=["*"]
+        )
 
     CFG_DIRECTORY = options.cfgdirectory
     PID_FILE = options.pid_file
     write_pid()
 
     log.info('Listening on port %d, starting to rock and roll!' % options.port)
-    app.add_service(Service(http.HttpServer(http_handler), options.port,
-            options.bind_addr))
-    app.add_loop(Loop(read_status, options.statusfile), keep_alive=True)
+    asyncio.create_task(read_status(options.statusfile))
+
     if os.path.isfile(options.logfile):
         LOG_ENABLED = True
-        app.add_loop(Loop(read_log, options.logfile), keep_alive=True)
-    app.run()
-    return 1
+        asyncio.create_task(read_log(options.logfile))
 
+    cfg = uvicorn.Config(app, host=options.bind_addr or '0.0.0.0', port=options.port)
+    await uvicorn.Server(cfg).serve()
 
 def _exitfunc(*args):
     global PID_FILE
     if PID_FILE is not None and os.path.isfile(PID_FILE):
-        print "Cleaning up PID."
+        print("Cleaning up PID.")
         os.unlink(PID_FILE)
-    print "Exiting."
-    sys.exit(0)
+    # print("Exiting.")
+    # sys.exit(0)
 
 
 if __name__ == '__main__':
-    pid = str(os.getpid())
-
     atexit.register(_exitfunc)
     signal(SIGTERM, _exitfunc)
-
-    sys.exit(main(sys.argv))
+    try:
+        asyncio.run(main(sys.argv))
+    except KeyboardInterrupt:
+        sys.exit(0)
