@@ -14,6 +14,7 @@ setup(name='nagios-api',
       install_requires=[
         'fastapi',
         'uvicorn',
-        'requests'
+        'requests',
+        'redis'
       ]
      )

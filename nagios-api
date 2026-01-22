@@ -27,6 +27,7 @@ from signal import signal, SIGTERM
 from typing import Optional
 
 import uvicorn
+import redis
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -47,6 +48,8 @@ NLOGLINES = 0
 
 PID_FILE = "/var/run/nagios-api.pid"
 CFG_DIRECTORY = "/usr/local/nagios/etc/objects"
+REDIS = None
+IP_REGEX = re.compile(r'^\d+\.\d+\.\d+\.\d+$')
 
 cmd_lock = asyncio.Lock()
 app = FastAPI()
@@ -105,7 +108,13 @@ async def http_state(req, objid, reqobj):
     global NAGIOS
     if objid is not None:
         return json_error(req, 'Unexpected object ID.')
-    return json_response(req, NAGIOS.for_json())
+    response = NAGIOS.for_json()
+    hostnames = response.keys()
+    ips = REDIS.mget(map(lambda host: 'hostname:%s:ip' % host, hostnames))
+    host_ip = dict(zip(hostnames, ips))
+    for host, info in response.items():
+        info['ip'] = host_ip[host]
+    return json_response(req, response)
 
 
 async def http_objects(req, objid, reqobj):
@@ -140,9 +149,17 @@ async def http_host(req, objid, reqobj):
     '''Get a view of a single host.
     Shows all of the variables for the host object.
     '''
-    global NAGIOS
+    global NAGIOS, REDIS, IP_REGEX
     if not objid:
         return json_error(req, 'No hostname provided.')
+    elif IP_REGEX.match(objid):
+        hostname = REDIS.get("ip:%s:hostname" % objid)
+        if hostname:
+            objid = hostname
+            if objid not in NAGIOS.hosts.keys():
+                return json_error(req, 'Unknown hostname.')
+        else:
+            return json_error(req, 'Unknown ip.')
     elif objid not in NAGIOS.hosts.keys():
         return json_error(req, 'Unknown hostname.')
     ret = {}
@@ -1041,7 +1058,7 @@ async def main(argv):
     '''A simple REST API for Nagios3.
 
     '''
-    global CMDFILE, CMD_ENABLED, LOG_ENABLED, PID_FILE, CFG_DIRECTORY
+    global CMDFILE, CMD_ENABLED, LOG_ENABLED, PID_FILE, CFG_DIRECTORY, REDIS
 
     parser = OptionParser(description='Give Nagios a REST API.')
     parser.add_option('-o', '--allow-origin', dest='alloworigin', metavar='ORIGIN',
@@ -1088,6 +1105,7 @@ async def main(argv):
 
     CFG_DIRECTORY = options.cfgdirectory
     PID_FILE = options.pid_file
+    REDIS = redis.StrictRedis(host='localhost', port=6379, db=0)
     write_pid()
 
     log.info('Listening on port %d, starting to rock and roll!' % options.port)
