@@ -1029,17 +1029,13 @@ def write_pid():
 
     '''
     global PID_FILE
-    if os.path.isfile(PID_FILE):
-        sys.stderr.write("%s already exists, exiting\n" % PID_FILE)
+    try:
+        with open(PID_FILE, 'w') as f:
+            f.write(str(os.getpid()))
+    except Exception as e:
+        sys.stderr.write("%s\n" % e)
+        sys.stderr.write("Unable to write pid file: %s\n" % PID_FILE)
         sys.exit(1)
-    else:
-        try:
-            with open(PID_FILE, 'w') as f:
-                f.write(str(os.getpid()))
-        except Exception as e:
-            sys.stderr.write("%s\n" % e)
-            sys.stderr.write("Unable to write pid file: %s\n" % PID_FILE)
-            sys.exit(1)
 
 async def main(argv):
     '''A simple REST API for Nagios3.
